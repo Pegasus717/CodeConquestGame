@@ -4,15 +4,18 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends python3 g++ make ca-certificates \
   && rm -rf /var/lib/apt/lists/*
 
+# node:22-bookworm-slim includes built-in user `node` with UID 1000 (required by Hugging Face Spaces)
 WORKDIR /app
 
-COPY package.json package-lock.json ./
+COPY --chown=node:node package.json package-lock.json ./
 RUN npm ci
 
-COPY . .
-RUN npm run build
+COPY --chown=node:node . .
+RUN npm run build \
+  && mkdir -p /app/data \
+  && chown -R node:node /app
 
-RUN mkdir -p /app/data
+USER node
 
 ENV NODE_ENV=production \
     PORT=4175 \

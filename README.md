@@ -1,3 +1,13 @@
+---
+title: Code Conquest Arena
+emoji: 🚀
+colorFrom: blue
+colorTo: indigo
+sdk: docker
+app_port: 4175
+pinned: false
+---
+
 # Code Conquest Arena (Shaastra 2027)
 
 Interactive, cross-platform web simulator and manual strategy arena for **Code Conquest (Shaastra 2027)**, featuring the **exact official Code Conquest visual theme, canvas sprites, 11-step C++17 turn engine**, **remote 2-player rooms**, and **uploaded bot execution**.
