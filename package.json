@@ -1,0 +1,34 @@
+{
+  "name": "code-conquest-arena",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Interactive playable web simulator and strategy lab for Shaastra 2027 Code Conquest",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:web": "vite",
+    "bridge": "node --experimental-strip-types server/bridge.mjs",
+    "build": "tsc -b && vite build",
+    "preview": "vite preview",
+    "start": "node --experimental-strip-types server/bridge.mjs --serve",
+    "test:engine": "node --experimental-strip-types tests/verify-engine.ts",
+    "test:bridge": "node tests/verify-bridge.mjs",
+    "test:multiplayer": "node --experimental-strip-types tests/verify-multiplayer.mjs"
+  },
+  "dependencies": {
+    "@fontsource/jetbrains-mono": "^5.3.0",
+    "@fontsource/plus-jakarta-sans": "^5.3.0",
+    "@fontsource/space-grotesk": "^5.3.0",
+    "jszip": "^3.10.1",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.5"
+  }
+}
