@@ -1548,3 +1548,47 @@ export class Renderer {
     }
   }
 }
+
+/** Draw lightweight interactive hover tile + path preview on an overlay canvas without redrawing base terrain. */
+export function drawHoverOverlay(
+  ctx: CanvasRenderingContext2D,
+  W: number,
+  H: number,
+  cs: number,
+  hoverCell: [number, number] | null,
+  hoverPath?: number[]
+) {
+  ctx.clearRect(0, 0, W * cs, H * cs);
+  const center = (x: number, y: number): [number, number] => [x * cs + cs / 2, y * cs + cs / 2];
+
+  if (hoverPath && hoverPath.length >= 2) {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(245, 197, 66, 0.78)';
+    ctx.lineWidth = Math.max(1.8, cs * 0.11);
+    ctx.setLineDash([cs * 0.18, cs * 0.14]);
+    ctx.beginPath();
+    hoverPath.forEach((cell, idx) => {
+      const [cx, cy] = center(cell % W, Math.floor(cell / W));
+      if (idx === 0) ctx.moveTo(cx, cy);
+      else ctx.lineTo(cx, cy);
+    });
+    ctx.stroke();
+    const lastCell = hoverPath[hoverPath.length - 1];
+    const [ex, ey] = center(lastCell % W, Math.floor(lastCell / W));
+    ctx.setLineDash([]);
+    ctx.fillStyle = 'rgba(245, 197, 66, 0.92)';
+    ctx.beginPath();
+    ctx.arc(ex, ey, Math.max(3, cs * 0.18), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  if (hoverCell) {
+    const [hx, hy] = hoverCell;
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255,255,255,0.52)';
+    ctx.lineWidth = Math.max(1.2, cs * 0.065);
+    ctx.strokeRect(hx * cs + 1, hy * cs + 1, cs - 2, cs - 2);
+    ctx.restore();
+  }
+}

@@ -289,13 +289,25 @@ code {
   flex: 1;
   min-height: 0;
   width: 100%;
-  overflow: auto;
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  padding: 10px 12px 74px;
-  scrollbar-width: thin;
-  scrollbar-color: #293654 transparent;
+  position: relative;
+  overflow: hidden;
+  user-select: none;
+  touch-action: none;
+  cursor: grab;
+  background: radial-gradient(circle at 50% 44%, #101727 0%, #070a11 72%);
+}
+
+.cc-board-viewport.panning,
+.cc-board-viewport.panning canvas {
+  cursor: grabbing;
+}
+
+.cc-board-stage {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+  will-change: transform;
 }
 
 .cc-board-frame {
@@ -308,7 +320,12 @@ code {
 
 .cc-board-frame canvas {
   display: block;
-  cursor: crosshair;
+}
+
+.cc-board-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
 }
 
 /* Top-left Turn + Vision HUD inside map */
@@ -403,8 +420,11 @@ code {
 /* Tile Hover Tooltip */
 .cc-tip {
   position: absolute;
+  left: 0;
+  top: 0;
   z-index: 8;
   pointer-events: none;
+  will-change: transform;
   min-width: 170px;
   max-width: 260px;
   font-size: 0.86rem;

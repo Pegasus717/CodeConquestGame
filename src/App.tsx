@@ -1699,7 +1699,7 @@ export default function App() {
       return {
         selectedRoverId: null,
         activePlayer: viewP,
-        hoverCell,
+        hoverCell: null,
         actionMode: 'auto',
         queuedTargets: [],
         standingPaths: [],
@@ -1765,22 +1765,6 @@ export default function App() {
         }
       }
 
-    // Preview BFS path when hovering a distant tile with selectedRover in Auto BFS mode
-    let hoverPath: number[] | undefined;
-    if (selectedRover && hoverCell && actionMode === 'auto' && pathMode === 'bfs' && !marchingLabel) {
-      const [hx, hy] = hoverCell;
-      const dist = Math.abs(hx - selectedRover.x) + Math.abs(hy - selectedRover.y);
-      if (dist >= 2 && activeReplay.rock[hy * activeReplay.width + hx] !== '1') {
-        const blocked = new Set<number>();
-        for (const rv of controlledRovers) if (rv.id !== selectedRover.id) blocked.add(rv.y * activeReplay.width + rv.x);
-        let pts = bfsPath(boardView.board, boardView.mem, selectedRover.x, selectedRover.y, (gx, gy) => gx === hx && gy === hy, blocked, true);
-        if (pts.length === 0) {
-          pts = bfsPath(boardView.board, boardView.mem, selectedRover.x, selectedRover.y, (gx, gy) => gx === hx && gy === hy, blocked, false);
-        }
-        if (pts.length >= 2) hoverPath = [selectedRover.y * activeReplay.width + selectedRover.x, ...pts];
-      }
-    }
-
     const actionableMoves: TacticalOverlay['actionableMoves'] = [];
     if (selectedRover) {
       const curTurn = activeReplay.turns[latestTurn];
@@ -1808,11 +1792,10 @@ export default function App() {
     return {
       selectedRoverId,
       activePlayer: controllingSeat,
-      hoverCell,
+      hoverCell: null,
       actionMode,
       queuedTargets,
       standingPaths,
-      hoverPath,
       customPath: customDraft && customDraft.roverId === selectedRoverId ? customDraft.cells : undefined,
       actionableMoves,
       memoryOre: memSnap ? memSnap.ore : localMem?.lastOre ?? null,
@@ -1827,7 +1810,6 @@ export default function App() {
     uploadedReplay,
     memories,
     isInspectingPast,
-    hoverCell,
     controlledRovers,
     activeInput,
     activeReplay,
@@ -1837,7 +1819,41 @@ export default function App() {
     selectedRoverId,
     selectedRover,
     actionMode,
+    customDraft,
+  ]);
+
+  // Separate lightweight BFS hoverPath memo so pointer motion only redraws the tiny overlay canvas
+  const hoverPath: number[] | undefined = useMemo(() => {
+    if (isInspectingPast || controllingSeat === null) return undefined;
+    if (!selectedRover || !hoverCell || actionMode !== 'auto' || pathMode !== 'bfs' || marchingLabel) return undefined;
+    const [hx, hy] = hoverCell;
+    const dist = Math.abs(hx - selectedRover.x) + Math.abs(hy - selectedRover.y);
+    if (dist < 2 || activeReplay.rock[hy * activeReplay.width + hx] === '1') return undefined;
+    const boardView =
+      isRemote && remoteSession
+        ? buildRemoteBoardView(remoteSession.snap)
+        : { board: game, mem: memories[controllingSeat] };
+    const blocked = new Set<number>();
+    for (const rv of controlledRovers) if (rv.id !== selectedRover.id) blocked.add(rv.y * activeReplay.width + rv.x);
+    let pts = bfsPath(boardView.board, boardView.mem, selectedRover.x, selectedRover.y, (gx, gy) => gx === hx && gy === hy, blocked, true);
+    if (pts.length === 0) {
+      pts = bfsPath(boardView.board, boardView.mem, selectedRover.x, selectedRover.y, (gx, gy) => gx === hx && gy === hy, blocked, false);
+    }
+    return pts.length >= 2 ? [selectedRover.y * activeReplay.width + selectedRover.x, ...pts] : undefined;
+  }, [
+    isInspectingPast,
+    controllingSeat,
+    selectedRover,
+    hoverCell,
+    actionMode,
+    pathMode,
     marchingLabel,
+    activeReplay,
+    isRemote,
+    remoteSession,
+    game,
+    memories,
+    controlledRovers,
   ]);
 
   const arenaEval = activeArena ? activeArena.evaluate(game) : null;
@@ -2098,6 +2114,7 @@ export default function App() {
             onChangeFog={setFogMode}
             showHazards={showHazards}
             tactical={tactical}
+            hoverPath={hoverPath}
             bannerClosed={bannerClosed}
             arenaOutcome={arenaOutcome}
             onCloseBanner={() => setBannerClosed(true)}
