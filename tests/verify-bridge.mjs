@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const port = 4179;
+const testDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-bridge-db-'));
 const srv = spawn(process.execPath, ['--experimental-strip-types', 'server/bridge.mjs', '--serve'], {
-  env: { ...process.env, PORT: String(port) },
+  env: { ...process.env, PORT: String(port), DATA_DIR: testDataDir },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
 
@@ -168,7 +172,50 @@ int main() {
     body: JSON.stringify({ sessionId: slowStart.sessionId }),
   });
 
-  console.log('Bridge + Python + C++17 + crash/EPIPE/timeout checks: PASSED.');
+  // 6. Test named .js upload + shared DB persistence across server restarts
+  const jsUp = await (await fetch(`http://127.0.0.1:${port}/api/bot/upload`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      filename: 'custom.js',
+      name: 'Shared JS Champion',
+      kind: 'js',
+      text: 'function decide() { return []; }',
+    }),
+  })).json();
+  assert.ok(jsUp.ok && jsUp.bot.name === 'Shared JS Champion' && jsUp.bot.kind === 'js');
+
+  srv.kill('SIGTERM');
+  await delay(300);
+
+  // Restart server against same DATA_DIR to verify persistent database
+  const port2 = 4180;
+  const srv2 = spawn(process.execPath, ['--experimental-strip-types', 'server/bridge.mjs', '--serve'], {
+    env: { ...process.env, PORT: String(port2), DATA_DIR: testDataDir },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  try {
+    let ok2 = false;
+    for (let i = 0; i < 30; i++) {
+      try {
+        const r = await fetch(`http://127.0.0.1:${port2}/api/health`);
+        if (r.ok) {
+          ok2 = true;
+          break;
+        }
+      } catch {}
+      await delay(150);
+    }
+    assert.ok(ok2, 'Restarted bridge server must come up cleanly');
+    const persisted = await (await fetch(`http://127.0.0.1:${port2}/api/bots`)).json();
+    assert.ok(persisted.bots.some(b => b.name === 'Shared JS Champion' && b.jsCode), 'JS bot must persist across restarts');
+    assert.ok(persisted.bots.some(b => b.id === cppUp.bot.id), 'Compiled C++17 bot must persist across restarts');
+  } finally {
+    srv2.kill('SIGTERM');
+  }
+
+  console.log('Bridge + Python + C++17 + shared persistent DB + crash/EPIPE/timeout checks: PASSED.');
 } finally {
   srv.kill('SIGTERM');
+  fs.rmSync(testDataDir, { recursive: true, force: true });
 }

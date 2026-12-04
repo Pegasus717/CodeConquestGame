@@ -19,6 +19,20 @@ npm run build
 npm start
 ```
 
+## Live Public Deployment (No Login + Shared Bot Database)
+
+Anyone opening the live URL gets open access without accounts/login. Every uploaded `.zip`, `.py`, `.cpp`, or `.js` bot (with its custom display name) is stored on the server in `DATA_DIR` (`./data` locally, `/app/data` in Docker) so any visitor can pick and pit any uploaded bots against each other.
+
+- **Docker (works on Render, Railway, Fly.io, DigitalOcean, VPS)**:
+  Included `Dockerfile` installs `Node 22`, `python3`, `g++`, and `make`, builds the frontend, and serves `http://0.0.0.0:4175`. Mount a persistent volume at `/app/data` (`DATA_DIR=/app/data`) so uploaded bots survive deploys.
+- **Render 1-Click Blueprint**:
+  Included `render.yaml` deploys automatically from GitHub using `Dockerfile` with health check `/api/health`.
+- **Docker CLI**:
+  ```sh
+  docker build -t code-conquest-arena .
+  docker run -d -p 4175:4175 -v cc-bot-db:/app/data code-conquest-arena
+  ```
+
 ## Game Modes
 
 1. **Remote 2-Player Room (`Remote 2P Room`)**:

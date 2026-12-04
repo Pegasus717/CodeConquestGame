@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: code-conquest-arena
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATA_DIR
+        value: /app/data
+    # To persist uploaded bots across redeploys on Render Starter+ plans, attach a persistent disk at /app/data:
+    # disk:
+    #   name: bot-db-storage
+    #   mountPath: /app/data
+    #   sizeGB: 1

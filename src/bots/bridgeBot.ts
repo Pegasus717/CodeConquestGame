@@ -17,7 +17,10 @@ export interface BridgeHealth {
 export interface UploadedBotInfo {
   id: string;
   name: string;
+  kind?: 'zip' | 'python' | 'cpp' | 'js' | 'local';
   cmd: string;
+  createdAt?: number;
+  jsCode?: string;
 }
 
 export async function checkBridgeHealth(): Promise<BridgeHealth> {
@@ -41,22 +44,24 @@ export async function fetchUploadedBots(): Promise<UploadedBotInfo[]> {
   }
 }
 
-export async function uploadNativeBotFile(file: File): Promise<{ id: string; name: string; cmd: string }> {
+export async function uploadNativeBotFile(file: File, customName?: string): Promise<UploadedBotInfo> {
   const lower = file.name.toLowerCase();
-  let payload: Record<string, string>;
+  const payload: Record<string, string> = {
+    filename: file.name,
+  };
+  if (customName?.trim()) payload.name = customName.trim();
+
   if (lower.endsWith('.zip')) {
     const buf = await file.arrayBuffer();
     const bytes = new Uint8Array(buf);
     let bin = '';
     for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-    payload = { filename: file.name, kind: 'zip', contentBase64: btoa(bin) };
+    payload.kind = 'zip';
+    payload.contentBase64 = btoa(bin);
   } else {
     const text = await file.text();
-    payload = {
-      filename: file.name,
-      kind: lower.endsWith('.cpp') ? 'cpp' : 'python',
-      text,
-    };
+    payload.kind = lower.endsWith('.cpp') ? 'cpp' : lower.endsWith('.js') ? 'js' : 'python';
+    payload.text = text;
   }
   const res = await fetch('/api/bot/upload', {
     method: 'POST',
@@ -68,11 +73,28 @@ export async function uploadNativeBotFile(file: File): Promise<{ id: string; nam
   return data.bot;
 }
 
-export async function registerLocalBotDir(dirPath: string): Promise<{ id: string; name: string; cmd: string }> {
+export async function saveJsBotToDb(name: string, code: string): Promise<UploadedBotInfo> {
+  const cleanName = name.trim() || 'Custom JS Bot';
+  const res = await fetch('/api/bot/upload', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      filename: `${cleanName.replace(/[^a-zA-Z0-9_-]/g, '_') || 'bot'}.js`,
+      name: cleanName,
+      kind: 'js',
+      text: code,
+    }),
+  });
+  const data = await res.json();
+  if (!data.ok) throw new Error(data.error || 'Failed to save JS bot');
+  return data.bot;
+}
+
+export async function registerLocalBotDir(dirPath: string, customName?: string): Promise<UploadedBotInfo> {
   const res = await fetch('/api/bot/local', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ dirPath }),
+    body: JSON.stringify({ dirPath, name: customName?.trim() || undefined }),
   });
   const data = await res.json();
   if (!data.ok) throw new Error(data.error || 'Failed to register local bot folder');

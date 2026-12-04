@@ -6,14 +6,17 @@ import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import JSZip from 'jszip';
 import { RoomManager } from './rooms.mjs';
+import { BotDatabase, sanitizeBotName } from './botDb.mjs';
 
 const PORT = Number(process.env.PORT || 4175);
 const HOST = process.env.HOST || '0.0.0.0';
-const SERVE_DIST = process.argv.includes('--serve');
 const DIST_DIR = path.resolve(process.cwd(), 'dist');
-const WORK_ROOT = path.join(os.tmpdir(), 'code-conquest-arena-bots');
+const SERVE_DIST = process.argv.includes('--serve') || (process.env.NODE_ENV === 'production' && fs.existsSync(path.join(DIST_DIR, 'index.html')));
+const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(process.cwd(), 'data'));
 const MAX_STDOUT_BYTES = 2 * 1024 * 1024;
+const SESSION_IDLE_MS = 15 * 60 * 1000;
 const roomManager = new RoomManager();
+const botDb = new BotDatabase(DATA_DIR);
 
 function getLanIps() {
   const ips = [];
@@ -25,8 +28,6 @@ function getLanIps() {
   }
   return ips;
 }
-
-fs.mkdirSync(WORK_ROOT, { recursive: true });
 
 function detectCommand(cmds) {
   for (const c of cmds) {
@@ -130,8 +131,16 @@ function compileCppSources(dir, cppFiles, outExe) {
   }
 }
 
-const bots = new Map();     // botId -> { id, name, dir, cmd, temp }
-const sessions = new Map(); // sessionId -> { proc, stdoutBuf, lines, stderrLines, deadReason, waitLine }
+const sessions = new Map(); // sessionId -> { proc, stdoutBuf, lines, stderrLines, deadReason, waiters, lastActivity }
+
+setInterval(() => {
+  const cutoff = Date.now() - SESSION_IDLE_MS;
+  for (const [sid, sess] of sessions.entries()) {
+    if ((sess.lastActivity ?? 0) < cutoff) {
+      stopSession(sid);
+    }
+  }
+}, 60 * 1000).unref();
 
 function splitCmdLine(line) {
   const parts = [];
@@ -220,7 +229,7 @@ function sendJson(res, status, data) {
   res.end(body);
 }
 
-async function handleUploadZip(name, buf) {
+async function handleUploadZip(filename, buf, customName) {
   if (buf.length > 1024 * 1024) throw new Error('Zip exceeds 1 MB limit (Rule U1)');
   const zip = await JSZip.loadAsync(buf);
   const entries = Object.values(zip.files).filter(f => !f.dir);
@@ -243,77 +252,115 @@ async function handleUploadZip(name, buf) {
   const stripPrefix = firstSegs.size === 1 && !firstSegs.has('') ? Array.from(firstSegs)[0] + '/' : '';
 
   const botId = randomUUID();
-  const dir = path.join(WORK_ROOT, botId);
+  const dir = botDb.botDir(botId);
   fs.mkdirSync(dir, { recursive: true });
 
-  for (const item of relPaths) {
-    const rel = stripPrefix ? item.clean.slice(stripPrefix.length) : item.clean;
-    if (!rel) continue;
-    const dest = path.join(dir, rel);
-    fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.writeFileSync(dest, item.data);
-  }
+  try {
+    for (const item of relPaths) {
+      const rel = stripPrefix ? item.clean.slice(stripPrefix.length) : item.clean;
+      if (!rel) continue;
+      const dest = path.join(dir, rel);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, item.data);
+    }
 
-  // Check whether a binary appropriate for this OS already exists, else build from source
-  const outExe = process.platform === 'win32' ? 'bot.exe' : 'bot';
-  const hasNativeBinary = process.platform === 'win32'
-    ? fs.existsSync(path.join(dir, 'bot.exe'))
-    : fs.existsSync(path.join(dir, 'bot'));
+    // Check whether a binary appropriate for this OS already exists, else build from source
+    const outExe = process.platform === 'win32' ? 'bot.exe' : 'bot';
+    const hasNativeBinary = process.platform === 'win32'
+      ? fs.existsSync(path.join(dir, 'bot.exe'))
+      : fs.existsSync(path.join(dir, 'bot'));
 
-  if (!hasNativeBinary) {
-    const makefile = path.join(dir, 'Makefile');
-    const cppList = fs.readdirSync(dir).filter(f => f.toLowerCase().endsWith('.cpp'));
-    if (fs.existsSync(makefile) && HAS_MAKE) {
-      const makeCmd = detectCommand(['make', 'mingw32-make']);
-      const makeArgs = GPP_CMD ? [`CXX=${GPP_CMD}`] : [];
-      const build = spawnSync(makeCmd, makeArgs, { cwd: dir, env: envWithCompiler(), encoding: 'utf8', timeout: 30000 });
-      if (build.status !== 0 && cppList.length > 0 && HAS_GPP) {
+    if (!hasNativeBinary) {
+      const makefile = path.join(dir, 'Makefile');
+      const cppList = fs.readdirSync(dir).filter(f => f.toLowerCase().endsWith('.cpp'));
+      if (fs.existsSync(makefile) && HAS_MAKE) {
+        const makeCmd = detectCommand(['make', 'mingw32-make']);
+        const makeArgs = GPP_CMD ? [`CXX=${GPP_CMD}`] : [];
+        const build = spawnSync(makeCmd, makeArgs, { cwd: dir, env: envWithCompiler(), encoding: 'utf8', timeout: 30000 });
+        if (build.status !== 0 && cppList.length > 0 && HAS_GPP) {
+          compileCppSources(dir, cppList.includes('bot.cpp') ? ['bot.cpp'] : cppList, outExe);
+        } else if (build.status !== 0) {
+          throw new Error(`make failed: ${build.stderr || build.stdout}`);
+        }
+      } else if (cppList.length > 0 && HAS_GPP) {
         compileCppSources(dir, cppList.includes('bot.cpp') ? ['bot.cpp'] : cppList, outExe);
-      } else if (build.status !== 0) {
-        throw new Error(`make failed: ${build.stderr || build.stdout}`);
       }
-    } else if (cppList.length > 0 && HAS_GPP) {
-      compileCppSources(dir, cppList.includes('bot.cpp') ? ['bot.cpp'] : cppList, outExe);
     }
-  }
 
-  if (!fs.existsSync(path.join(dir, 'bot.cmd'))) {
-    if (fs.existsSync(path.join(dir, outExe))) {
-      fs.writeFileSync(path.join(dir, 'bot.cmd'), process.platform === 'win32' ? 'bot.exe\n' : './bot\n', 'utf8');
-    } else if (fs.existsSync(path.join(dir, 'bot.py')) && PYTHON_CMD) {
-      fs.writeFileSync(path.join(dir, 'bot.cmd'), `${PYTHON_CMD} bot.py\n`, 'utf8');
+    if (!fs.existsSync(path.join(dir, 'bot.cmd'))) {
+      if (fs.existsSync(path.join(dir, outExe))) {
+        fs.writeFileSync(path.join(dir, 'bot.cmd'), process.platform === 'win32' ? 'bot.exe\n' : './bot\n', 'utf8');
+      } else if (fs.existsSync(path.join(dir, 'bot.py')) && PYTHON_CMD) {
+        fs.writeFileSync(path.join(dir, 'bot.cmd'), `${PYTHON_CMD} bot.py\n`, 'utf8');
+      }
     }
-  }
 
-  const cmd = readBotCmd(dir);
-  const bot = { id: botId, name: name.replace(/\.zip$/i, ''), dir, cmd, temp: true };
-  bots.set(botId, bot);
-  return bot;
+    const cmd = readBotCmd(dir);
+    return botDb.add({
+      id: botId,
+      name: sanitizeBotName(customName, filename.replace(/\.zip$/i, '')),
+      kind: 'zip',
+      cmd,
+      dir,
+      createdAt: Date.now(),
+    });
+  } catch (err) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw err;
+  }
 }
 
-function handleUploadSingleFile(name, text, kind) {
-  const botId = randomUUID();
-  const dir = path.join(WORK_ROOT, botId);
-  fs.mkdirSync(dir, { recursive: true });
-
-  if (kind === 'python' || name.endsWith('.py')) {
-    if (!PYTHON_CMD) throw new Error('Python not found on this machine');
-    fs.writeFileSync(path.join(dir, 'bot.py'), text, 'utf8');
-    fs.writeFileSync(path.join(dir, 'bot.cmd'), `${PYTHON_CMD} bot.py\n`, 'utf8');
-  } else if (kind === 'cpp' || name.endsWith('.cpp')) {
-    if (!HAS_GPP) throw new Error('g++/clang++ not found on this machine');
-    fs.writeFileSync(path.join(dir, 'bot.cpp'), text, 'utf8');
-    const outExe = process.platform === 'win32' ? 'bot.exe' : 'bot';
-    compileCppSources(dir, ['bot.cpp'], outExe);
-    fs.writeFileSync(path.join(dir, 'bot.cmd'), process.platform === 'win32' ? 'bot.exe\n' : './bot\n', 'utf8');
-  } else {
-    throw new Error('Unsupported file type (expected .zip, .py, or .cpp)');
+function handleUploadSingleFile(filename, text, kind, customName) {
+  const lower = filename.toLowerCase();
+  if (kind === 'js' || lower.endsWith('.js')) {
+    if (text.length > 512 * 1024) throw new Error('JS bot file exceeds 512 KB limit');
+    const botId = randomUUID();
+    return botDb.add({
+      id: botId,
+      name: sanitizeBotName(customName, filename.replace(/\.js$/i, '')),
+      kind: 'js',
+      cmd: [],
+      dir: null,
+      jsCode: text,
+      createdAt: Date.now(),
+    });
   }
 
-  const cmd = readBotCmd(dir);
-  const bot = { id: botId, name: name.replace(/\.(py|cpp)$/i, ''), dir, cmd, temp: true };
-  bots.set(botId, bot);
-  return bot;
+  const botId = randomUUID();
+  const dir = botDb.botDir(botId);
+  fs.mkdirSync(dir, { recursive: true });
+
+  try {
+    let resolvedKind = 'python';
+    if (kind === 'python' || lower.endsWith('.py')) {
+      if (!PYTHON_CMD) throw new Error('Python not found on this machine');
+      fs.writeFileSync(path.join(dir, 'bot.py'), text, 'utf8');
+      fs.writeFileSync(path.join(dir, 'bot.cmd'), `${PYTHON_CMD} bot.py\n`, 'utf8');
+      resolvedKind = 'python';
+    } else if (kind === 'cpp' || lower.endsWith('.cpp')) {
+      if (!HAS_GPP) throw new Error('g++/clang++ not found on this machine');
+      fs.writeFileSync(path.join(dir, 'bot.cpp'), text, 'utf8');
+      const outExe = process.platform === 'win32' ? 'bot.exe' : 'bot';
+      compileCppSources(dir, ['bot.cpp'], outExe);
+      fs.writeFileSync(path.join(dir, 'bot.cmd'), process.platform === 'win32' ? 'bot.exe\n' : './bot\n', 'utf8');
+      resolvedKind = 'cpp';
+    } else {
+      throw new Error('Unsupported file type (expected .zip, .py, .cpp, or .js)');
+    }
+
+    const cmd = readBotCmd(dir);
+    return botDb.add({
+      id: botId,
+      name: sanitizeBotName(customName, filename.replace(/\.(py|cpp)$/i, '')),
+      kind: resolvedKind,
+      cmd,
+      dir,
+      createdAt: Date.now(),
+    });
+  } catch (err) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw err;
+  }
 }
 
 function spawnSession(bot) {
@@ -333,6 +380,7 @@ function spawnSession(bot) {
     stderrLines: [],
     deadReason: null,
     waiters: [],
+    lastActivity: Date.now(),
   };
 
   const notify = () => {
@@ -482,13 +530,14 @@ const server = http.createServer(async (req, res) => {
         gppCmd: GPP_CMD,
         port: PORT,
         serveDist: SERVE_DIST,
+        persistentDataDir: DATA_DIR,
+        botCount: botDb.count(),
         lanIps,
       });
     }
 
     if (req.method === 'GET' && url.pathname === '/api/bots') {
-      const list = Array.from(bots.values()).map(b => ({ id: b.id, name: b.name, cmd: b.cmd }));
-      return sendJson(res, 200, { ok: true, bots: list });
+      return sendJson(res, 200, { ok: true, bots: botDb.listPublic() });
     }
 
     // ---------- Remote 2P Multiplayer Rooms ----------
@@ -559,11 +608,21 @@ const server = http.createServer(async (req, res) => {
       let bot;
       if (body.kind === 'zip' || String(body.filename || '').toLowerCase().endsWith('.zip')) {
         const buf = Buffer.from(body.contentBase64 || '', 'base64');
-        bot = await handleUploadZip(body.filename || 'bot.zip', buf);
+        bot = await handleUploadZip(body.filename || 'bot.zip', buf, body.name);
       } else {
-        bot = handleUploadSingleFile(body.filename || 'bot.py', body.text || '', body.kind || '');
+        bot = handleUploadSingleFile(body.filename || 'bot.py', body.text || '', body.kind || '', body.name);
       }
-      return sendJson(res, 200, { ok: true, bot: { id: bot.id, name: bot.name, cmd: bot.cmd.join(' ') } });
+      return sendJson(res, 200, {
+        ok: true,
+        bot: {
+          id: bot.id,
+          name: bot.name,
+          kind: bot.kind,
+          cmd: bot.kind === 'js' ? 'in-browser .js' : bot.cmd.join(' '),
+          createdAt: bot.createdAt,
+          jsCode: bot.jsCode,
+        },
+      });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/bot/local') {
@@ -574,15 +633,27 @@ const server = http.createServer(async (req, res) => {
       }
       const cmd = readBotCmd(dir);
       const id = randomUUID();
-      const bot = { id, name: path.basename(dir), dir, cmd, temp: false };
-      bots.set(id, bot);
-      return sendJson(res, 200, { ok: true, bot: { id: bot.id, name: bot.name, cmd: bot.cmd.join(' '), dir: bot.dir } });
+      const bot = botDb.add({
+        id,
+        name: sanitizeBotName(body.name, path.basename(dir)),
+        kind: 'local',
+        cmd,
+        dir,
+        createdAt: Date.now(),
+      });
+      return sendJson(res, 200, {
+        ok: true,
+        bot: { id: bot.id, name: bot.name, kind: bot.kind, cmd: bot.cmd.join(' '), dir: bot.dir, createdAt: bot.createdAt },
+      });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/bot/session/start') {
       const body = await readJsonBody(req);
-      const bot = bots.get(body.botId);
+      const bot = botDb.get(body.botId);
       if (!bot) return sendJson(res, 404, { ok: false, error: 'Unknown botId' });
+      if (bot.kind === 'js') {
+        return sendJson(res, 400, { ok: false, error: 'JS bots execute inside the browser Web Worker' });
+      }
       const sess = spawnSession(bot);
       const timeoutMs = Number(body.timeoutMs || 3000);
       try {
@@ -610,6 +681,7 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const sess = sessions.get(body.sessionId);
       if (!sess) return sendJson(res, 404, { ok: false, error: 'Session not found or terminated' });
+      sess.lastActivity = Date.now();
 
       const turn = Number(body.turn);
       const timeoutMs = Number(body.timeoutMs || 250);

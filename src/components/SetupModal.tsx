@@ -4,6 +4,7 @@ import {
   checkBridgeHealth,
   fetchUploadedBots,
   registerLocalBotDir,
+  saveJsBotToDb,
   uploadNativeBotFile,
   type BridgeHealth,
   type UploadedBotInfo,
@@ -51,13 +52,21 @@ interface JsBotEntry {
   code: string;
 }
 
+type PendingUpload =
+  | { source: 'file'; file: File; targetSlot: 'p0' | 'p1' | 'any' }
+  | { source: 'dir'; dirPath: string; targetSlot: 'p0' | 'p1' | 'any' };
+
 const MAPS: MapPreset[] = mapsJson.maps;
 
 function specToChoice(spec: SeatSpec, fallback: string): string {
   if (spec.kind === 'builtin') return `builtin:${spec.botId}`;
-  if (spec.kind === 'native') return `native:${spec.nativeBotId}`;
-  if (spec.kind === 'js') return 'js:custom-js';
+  if (spec.kind === 'native') return `db:${spec.nativeBotId}`;
+  if (spec.kind === 'js') return 'draft-js';
   return fallback;
+}
+
+function defaultNameFromFilename(filename: string): string {
+  return filename.replace(/\.(zip|py|cpp|js)$/i, '').replace(/[_-]+/g, ' ').trim() || 'My Bot';
 }
 
 export const SetupModal: React.FC<Props> = ({
@@ -86,56 +95,59 @@ export const SetupModal: React.FC<Props> = ({
   const [remoteTurnTimerSec, setRemoteTurnTimerSec] = useState<number>(0);
   const [remoteBusy, setRemoteBusy] = useState(false);
 
-  // Shared Bot Roster (Uploaded Native + Custom JS + Built-ins)
-  const [uploadedNative, setUploadedNative] = useState<UploadedBotInfo[]>(() => {
+  // Public Shared Bot Database (persistent across all users, no login)
+  const [sharedBots, setSharedBots] = useState<UploadedBotInfo[]>(() => {
     const initial: UploadedBotInfo[] = [];
     for (const s of [current.p0, current.p1]) {
       if (s.kind === 'native' && !initial.some(x => x.id === s.nativeBotId)) {
-        initial.push({ id: s.nativeBotId, name: s.label, cmd: '' });
+        initial.push({ id: s.nativeBotId, name: s.label, cmd: '', kind: 'zip' });
       }
     }
     return initial;
   });
 
-  const [jsBots, setJsBots] = useState<JsBotEntry[]>(() => {
+  // Fallback / local JS draft editor
+  const [draftJs, setDraftJs] = useState<JsBotEntry>(() => {
     const activeJs = current.p1.kind === 'js' ? current.p1 : current.p0.kind === 'js' ? current.p0 : null;
-    return [
-      {
-        id: 'custom-js',
-        name: activeJs ? activeJs.label : 'Custom JS Bot',
-        code: activeJs ? activeJs.code : JS_BOT_TEMPLATE,
-      },
-    ];
+    return {
+      id: 'draft-js',
+      name: activeJs ? activeJs.label : 'Custom JS Bot',
+      code: activeJs ? activeJs.code : JS_BOT_TEMPLATE,
+    };
   });
-  const [editingJsId, setEditingJsId] = useState<string | null>(null);
 
-  // Explicit choices for Player 1 (Blue / P0) and Player 2 (Orange / P1)
+  // Player 1 (Blue / P0) and Player 2 (Orange / P1) choices
   const [p0Choice, setP0Choice] = useState<string>(() => specToChoice(current.p0, 'builtin:pipeline'));
   const [p1Choice, setP1Choice] = useState<string>(() => specToChoice(current.p1, 'builtin:starter'));
   const [swapSeats, setSwapSeats] = useState(false);
 
-  // Bridge status & messaging
+  // Pending Upload Naming Prompt
+  const [pendingUpload, setPendingUpload] = useState<PendingUpload | null>(null);
+  const [pendingName, setPendingName] = useState('');
+
+  // Bridge status & feedback
   const [bridge, setBridge] = useState<BridgeHealth>({ ok: false });
   const [localDirInput, setLocalDirInput] = useState('');
-  const [uploadingSlot, setUploadingSlot] = useState<'p0' | 'p1' | 'any' | null>(null);
+  const [savingBot, setSavingBot] = useState(false);
+  const [loadingDb, setLoadingDb] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const refreshBotDb = async () => {
+    setLoadingDb(true);
+    try {
+      const list = await fetchUploadedBots();
+      setSharedBots(list);
+    } finally {
+      setLoadingDb(false);
+    }
+  };
 
   useEffect(() => {
     checkBridgeHealth().then(h => {
       setBridge(h);
       if (h.ok) {
-        fetchUploadedBots().then(list => {
-          if (list.length > 0) {
-            setUploadedNative(prev => {
-              const merged = [...list];
-              for (const p of prev) {
-                if (!merged.some(m => m.id === p.id)) merged.push(p);
-              }
-              return merged;
-            });
-          }
-        });
+        void refreshBotDb();
       }
     });
   }, []);
@@ -159,56 +171,92 @@ export const SetupModal: React.FC<Props> = ({
     }
     if (mode === 'hvai') {
       setP1Choice(choice);
+    } else if (p0Choice.startsWith('builtin:')) {
+      setP0Choice(choice);
     } else {
-      // In Bot vs Bot, fill P1 first if P1 is still default builtin, else P2
-      if (p0Choice.startsWith('builtin:')) setP0Choice(choice);
-      else setP1Choice(choice);
+      setP1Choice(choice);
     }
   };
 
-  const handleBotFileUpload = async (file: File, targetSlot: 'p0' | 'p1' | 'any') => {
+  const queueFileForNaming = (file: File, targetSlot: 'p0' | 'p1' | 'any') => {
     setErrorMsg(null);
-    const lower = file.name.toLowerCase();
-    if (lower.endsWith('.js')) {
-      const text = await file.text();
-      const id = `js-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      const name = file.name.replace(/\.js$/i, '');
-      setJsBots(prev => [...prev, { id, name, code: text }]);
-      setEditingJsId(id);
-      assignChoiceToSlot(`js:${id}`, targetSlot);
-      setStatusMsg(`Loaded JS bot "${name}" and assigned it cleanly.`);
+    setPendingUpload({ source: 'file', file, targetSlot });
+    setPendingName(defaultNameFromFilename(file.name));
+  };
+
+  const queueDirForNaming = (targetSlot: 'p0' | 'p1' | 'any' = 'any') => {
+    const dirPath = localDirInput.trim();
+    if (!dirPath) return;
+    setErrorMsg(null);
+    const parts = dirPath.split(/[/\\]+/).filter(Boolean);
+    setPendingUpload({ source: 'dir', dirPath, targetSlot });
+    setPendingName(parts[parts.length - 1] || 'Local Bot');
+  };
+
+  const confirmUploadWithName = async () => {
+    if (!pendingUpload) return;
+    const cleanName = pendingName.trim();
+    if (!cleanName) {
+      setErrorMsg('Please enter a name for this bot before saving.');
       return;
     }
 
-    setUploadingSlot(targetSlot);
-    setStatusMsg(`Compiling & registering ${file.name}...`);
+    setErrorMsg(null);
+    setSavingBot(true);
+    setStatusMsg(`Saving "${cleanName}" to shared bot database...`);
     try {
-      const bot = await uploadNativeBotFile(file);
-      setUploadedNative(prev => [bot, ...prev.filter(x => x.id !== bot.id)]);
-      assignChoiceToSlot(`native:${bot.id}`, targetSlot);
-      setStatusMsg(`Ready: "${bot.name}" (${bot.cmd}) — assigned to ${targetSlot === 'p0' ? 'Player 1' : targetSlot === 'p1' ? 'Player 2' : mode === 'hvai' ? 'Opponent' : 'slot'}.`);
+      let saved: UploadedBotInfo;
+      if (pendingUpload.source === 'dir') {
+        saved = await registerLocalBotDir(pendingUpload.dirPath, cleanName);
+        setLocalDirInput('');
+      } else {
+        const lower = pendingUpload.file.name.toLowerCase();
+        if (lower.endsWith('.js') && !bridge.ok) {
+          // Static fallback if bridge is unavailable
+          const code = await pendingUpload.file.text();
+          setDraftJs({ id: 'draft-js', name: cleanName, code });
+          assignChoiceToSlot('draft-js', pendingUpload.targetSlot);
+          setPendingUpload(null);
+          setPendingName('');
+          setStatusMsg(`Loaded "${cleanName}" (.js) into browser session.`);
+          return;
+        }
+        saved = await uploadNativeBotFile(pendingUpload.file, cleanName);
+      }
+
+      setSharedBots(prev => [saved, ...prev.filter(x => x.id !== saved.id)]);
+      assignChoiceToSlot(`db:${saved.id}`, pendingUpload.targetSlot);
+      setPendingUpload(null);
+      setPendingName('');
+      setStatusMsg(
+        `Saved "${saved.name}" (${saved.kind ?? 'bot'}) to shared database — anyone can now select it!`
+      );
     } catch (err) {
       setStatusMsg(null);
       setErrorMsg((err as Error).message);
     } finally {
-      setUploadingSlot(null);
+      setSavingBot(false);
     }
   };
 
-  const handleRegisterLocalDir = async (targetSlot: 'p0' | 'p1' | 'any' = 'any') => {
-    if (!localDirInput.trim()) return;
+  const handlePublishDraftJs = async () => {
+    const name = draftJs.name.trim();
+    if (!name) {
+      setErrorMsg('Enter a name for your JavaScript bot before publishing.');
+      return;
+    }
     setErrorMsg(null);
-    setUploadingSlot(targetSlot);
+    setSavingBot(true);
     try {
-      const bot = await registerLocalBotDir(localDirInput.trim());
-      setUploadedNative(prev => [bot, ...prev.filter(x => x.id !== bot.id)]);
-      assignChoiceToSlot(`native:${bot.id}`, targetSlot);
-      setLocalDirInput('');
-      setStatusMsg(`Connected local folder "${bot.name}" (${bot.cmd}).`);
+      const saved = await saveJsBotToDb(name, draftJs.code);
+      setSharedBots(prev => [saved, ...prev.filter(x => x.id !== saved.id)]);
+      if (p0Choice === 'draft-js') setP0Choice(`db:${saved.id}`);
+      if (p1Choice === 'draft-js') setP1Choice(`db:${saved.id}`);
+      setStatusMsg(`Published "${saved.name}" (.js) to shared database!`);
     } catch (err) {
       setErrorMsg((err as Error).message);
     } finally {
-      setUploadingSlot(null);
+      setSavingBot(false);
     }
   };
 
@@ -227,16 +275,17 @@ export const SetupModal: React.FC<Props> = ({
   };
 
   const resolveChoice = (choice: string): SeatSpec => {
-    if (choice.startsWith('native:')) {
-      const id = choice.slice('native:'.length);
-      const found = uploadedNative.find(b => b.id === id);
-      if (!found) throw new Error('Selected uploaded bot is not loaded on bridge');
+    if (choice.startsWith('db:')) {
+      const id = choice.slice('db:'.length);
+      const found = sharedBots.find(b => b.id === id);
+      if (!found) throw new Error('Selected bot is no longer in the shared database (click Refresh DB)');
+      if (found.kind === 'js') {
+        return { kind: 'js', code: found.jsCode || '', label: found.name };
+      }
       return { kind: 'native', nativeBotId: found.id, label: found.name };
     }
-    if (choice.startsWith('js:')) {
-      const id = choice.slice('js:'.length);
-      const found = jsBots.find(j => j.id === id) ?? jsBots[0];
-      return { kind: 'js', code: found.code, label: found.name };
+    if (choice === 'draft-js') {
+      return { kind: 'js', code: draftJs.code, label: draftJs.name.trim() || 'Custom JS Bot' };
     }
     const bid = choice.replace(/^builtin:/, '') as BuiltinBotId;
     const meta = BUILTIN_BOTS.find(b => b.id === bid) ?? BUILTIN_BOTS[0];
@@ -312,11 +361,11 @@ export const SetupModal: React.FC<Props> = ({
 
   const renderBotSelect = (value: string, onChange: (val: string) => void, ariaLabel: string) => (
     <select className="cc-input" value={value} onChange={e => onChange(e.target.value)} aria-label={ariaLabel}>
-      {uploadedNative.length > 0 && (
-        <optgroup label="Uploaded Native Bots (.zip / .py / .cpp)">
-          {uploadedNative.map(b => (
-            <option key={b.id} value={`native:${b.id}`}>
-              {b.name} {b.cmd ? `(${b.cmd})` : ''}
+      {sharedBots.length > 0 && (
+        <optgroup label={`Shared Bot Database (${sharedBots.length}) — Uploaded by Anyone`}>
+          {sharedBots.map(b => (
+            <option key={b.id} value={`db:${b.id}`}>
+              {b.name} [{b.kind || 'bot'}]
             </option>
           ))}
         </optgroup>
@@ -328,32 +377,22 @@ export const SetupModal: React.FC<Props> = ({
           </option>
         ))}
       </optgroup>
-      <optgroup label="In-Browser JavaScript Bots">
-        {jsBots.map(j => (
-          <option key={j.id} value={`js:${j.id}`}>
-            {j.name} (.js)
-          </option>
-        ))}
+      <optgroup label="In-Browser Draft">
+        <option value="draft-js">{draftJs.name || 'Custom JS Bot'} (Draft Editor)</option>
       </optgroup>
     </select>
   );
 
-  const activeJsEntry =
-    jsBots.find(j => j.id === editingJsId) ??
-    (mode === 'aivai' && p0Choice.startsWith('js:')
-      ? jsBots.find(j => `js:${j.id}` === p0Choice)
-      : p1Choice.startsWith('js:')
-      ? jsBots.find(j => `js:${j.id}` === p1Choice)
-      : null);
+  const showDraftEditor = (mode === 'aivai' && p0Choice === 'draft-js') || p1Choice === 'draft-js';
 
   return (
     <div className="cc-modal-backdrop" onClick={onClose}>
       <div className="cc-modal cc-modal-wide" onClick={e => e.stopPropagation()}>
         <div className="cc-modal-head">
           <div>
-            <h2>Match Setup &amp; Bot Upload</h2>
+            <h2>Code Conquest Arena · Match Setup</h2>
             <p className="cc-dim small">
-              Exact C++17 tournament engine · Upload bots (.zip/.py/.cpp/.js), run Bot vs Bot matches, or play remote 2P
+              Open access (no login) · Upload bots to the shared database so anyone can battle them
             </p>
           </div>
           <button className="cc-btn" onClick={onClose}>
@@ -402,7 +441,7 @@ export const SetupModal: React.FC<Props> = ({
 
             {mode === 'remote' && (
               <div className="cc-panel">
-                <h3>Remote 2-Player Multiplayer</h3>
+                <h3>Remote 2-Player Multiplayer (No Login)</h3>
                 <div className="cc-seg" style={{ marginBottom: 10 }}>
                   <button className={remoteAction === 'create' ? 'on' : ''} onClick={() => setRemoteAction('create')}>
                     Create Room
@@ -497,79 +536,133 @@ export const SetupModal: React.FC<Props> = ({
 
             {(mode === 'hvai' || mode === 'aivai') && (
               <>
-                {/* Step 1: Shared Bot Upload Library */}
+                {/* Step 1: Public Shared Bot Database */}
                 <div className="cc-panel cc-stack">
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                    <h3 style={{ margin: 0 }}>1. Upload Bots (.zip / .py / .cpp / .js)</h3>
-                    <span className="small">
-                      {bridge.ok ? (
-                        <span className="up">
-                          Bridge Ready · {bridge.pythonCmd || 'py'} · g++ {bridge.gppVersion ? `v${bridge.gppVersion}` : bridge.hasGpp ? 'ok' : 'no'}
-                        </span>
-                      ) : (
-                        <span className="down">Bridge Offline</span>
-                      )}
-                    </span>
+                    <h3 style={{ margin: 0 }}>1. Shared Bot Database ({sharedBots.length})</h3>
+                    <div className="cc-row">
+                      <button
+                        className="cc-btn cc-btn-sm"
+                        onClick={() => void refreshBotDb()}
+                        disabled={!bridge.ok || loadingDb}
+                        title="Reload bots uploaded by other players"
+                      >
+                        {loadingDb ? 'Sync...' : '↻ Refresh DB'}
+                      </button>
+                      <span className="small">
+                        {bridge.ok ? (
+                          <span className="up">
+                            Online · {bridge.pythonCmd || 'py'} · g++ {bridge.gppVersion ? `v${bridge.gppVersion}` : bridge.hasGpp ? 'ok' : 'no'}
+                          </span>
+                        ) : (
+                          <span className="down">Server Offline</span>
+                        )}
+                      </span>
+                    </div>
                   </div>
 
                   {bridge.ok && (!bridge.bridgeVersion || bridge.bridgeVersion < 2) && (
                     <div className="cc-alert cc-alert-err" style={{ marginBottom: 0 }}>
-                      Old bot server detected on port 4175! Restart <code>npm run dev</code> so C++17 uses GCC 15.2.
+                      Old server on port 4175! Restart <code>npm run dev</code> / <code>npm start</code> for C++17 GCC 15.2.
                     </div>
                   )}
 
-                  <label className="cc-upload-btn">
-                    <span>
-                      {uploadingSlot === 'any'
-                        ? 'Compiling bot...'
-                        : '+ Upload Bot File (.zip with bot.cmd, .py, .cpp, or .js)'}
-                    </span>
-                    <input
-                      type="file"
-                      accept=".zip,.py,.cpp,.js"
-                      hidden
-                      disabled={Boolean(uploadingSlot)}
-                      onChange={e => {
-                        const f = e.target.files?.[0];
-                        e.target.value = '';
-                        if (f) void handleBotFileUpload(f, 'any');
-                      }}
-                    />
-                  </label>
+                  {/* Inline Naming Step triggered right when user picks any file/folder */}
+                  {pendingUpload ? (
+                    <div className="cc-seat-box" style={{ ['--pc' as string]: '#38bdf8' }}>
+                      <div className="small">
+                        <b>Name Your Bot</b> —{' '}
+                        <span className="cc-dim">
+                          {pendingUpload.source === 'file' ? pendingUpload.file.name : pendingUpload.dirPath}
+                        </span>
+                      </div>
+                      <form
+                        className="cc-row"
+                        onSubmit={e => {
+                          e.preventDefault();
+                          void confirmUploadWithName();
+                        }}
+                      >
+                        <input
+                          className="cc-input"
+                          autoFocus
+                          maxLength={48}
+                          placeholder="Enter a name for this bot (visible to everyone)..."
+                          value={pendingName}
+                          onChange={e => setPendingName(e.target.value)}
+                          disabled={savingBot}
+                        />
+                        <button type="submit" className="cc-btn cc-btn-primary" disabled={savingBot}>
+                          {savingBot ? 'Saving...' : 'Save to DB'}
+                        </button>
+                        <button
+                          type="button"
+                          className="cc-btn"
+                          disabled={savingBot}
+                          onClick={() => {
+                            setPendingUpload(null);
+                            setPendingName('');
+                          }}
+                        >
+                          Cancel
+                        </button>
+                      </form>
+                    </div>
+                  ) : (
+                    <>
+                      <label className="cc-upload-btn">
+                        <span>+ Upload Bot to Shared Database (.zip, .py, .cpp, .js)</span>
+                        <input
+                          type="file"
+                          accept=".zip,.py,.cpp,.js"
+                          hidden
+                          disabled={savingBot}
+                          onChange={e => {
+                            const f = e.target.files?.[0];
+                            e.target.value = '';
+                            if (f) queueFileForNaming(f, 'any');
+                          }}
+                        />
+                      </label>
 
-                  <div className="cc-row">
-                    <input
-                      className="cc-input"
-                      placeholder="Or link local bot folder containing bot.cmd..."
-                      value={localDirInput}
-                      onChange={e => setLocalDirInput(e.target.value)}
-                    />
-                    <button
-                      className="cc-btn"
-                      onClick={() => void handleRegisterLocalDir('any')}
-                      disabled={!bridge.ok || Boolean(uploadingSlot)}
-                    >
-                      Link
-                    </button>
-                  </div>
+                      <div className="cc-row">
+                        <input
+                          className="cc-input"
+                          placeholder="Or connect local folder containing bot.cmd..."
+                          value={localDirInput}
+                          onChange={e => setLocalDirInput(e.target.value)}
+                        />
+                        <button
+                          className="cc-btn"
+                          onClick={() => queueDirForNaming('any')}
+                          disabled={!bridge.ok || savingBot || !localDirInput.trim()}
+                        >
+                          Link
+                        </button>
+                      </div>
+                    </>
+                  )}
 
-                  {uploadedNative.length > 0 && (
+                  {sharedBots.length > 0 ? (
                     <div className="cc-bot-chips">
-                      {uploadedNative.map(b => (
-                        <span key={b.id} className="cc-bot-chip">
+                      {sharedBots.map(b => (
+                        <span key={b.id} className="cc-bot-chip" title={b.cmd}>
                           <b>{b.name}</b>
+                          <span className="cc-dim" style={{ fontSize: '0.72rem' }}>
+                            {b.kind || 'bot'}
+                          </span>
                           {mode === 'aivai' ? (
                             <>
                               <button
-                                className={`cc-btn cc-btn-sm ${p0Choice === `native:${b.id}` ? 'on' : ''}`}
-                                onClick={() => setP0Choice(`native:${b.id}`)}
+                                className={`cc-btn cc-btn-sm ${p0Choice === `db:${b.id}` ? 'on' : ''}`}
+                                onClick={() => setP0Choice(`db:${b.id}`)}
                                 title={`Set ${b.name} as Player 1 (Blue)`}
                               >
                                 P1
                               </button>
                               <button
-                                className={`cc-btn cc-btn-sm ${p1Choice === `native:${b.id}` ? 'on' : ''}`}
-                                onClick={() => setP1Choice(`native:${b.id}`)}
+                                className={`cc-btn cc-btn-sm ${p1Choice === `db:${b.id}` ? 'on' : ''}`}
+                                onClick={() => setP1Choice(`db:${b.id}`)}
                                 title={`Set ${b.name} as Player 2 (Orange)`}
                               >
                                 P2
@@ -577,8 +670,8 @@ export const SetupModal: React.FC<Props> = ({
                             </>
                           ) : (
                             <button
-                              className={`cc-btn cc-btn-sm ${p1Choice === `native:${b.id}` ? 'on' : ''}`}
-                              onClick={() => setP1Choice(`native:${b.id}`)}
+                              className={`cc-btn cc-btn-sm ${p1Choice === `db:${b.id}` ? 'on' : ''}`}
+                              onClick={() => setP1Choice(`db:${b.id}`)}
                             >
                               Select
                             </button>
@@ -586,6 +679,8 @@ export const SetupModal: React.FC<Props> = ({
                         </span>
                       ))}
                     </div>
+                  ) : (
+                    <div className="cc-dim small">No bots uploaded yet — upload yours above to store it for everyone.</div>
                   )}
                 </div>
 
@@ -616,16 +711,16 @@ export const SetupModal: React.FC<Props> = ({
                           <Emblem p={0} size={14} /> Player 1 (Blue · P0)
                         </span>
                         <label className="cc-btn cc-btn-sm" style={{ cursor: 'pointer' }}>
-                          {uploadingSlot === 'p0' ? 'Uploading...' : '+ Upload P1'}
+                          + Upload P1
                           <input
                             type="file"
                             accept=".zip,.py,.cpp,.js"
                             hidden
-                            disabled={Boolean(uploadingSlot)}
+                            disabled={savingBot}
                             onChange={e => {
                               const f = e.target.files?.[0];
                               e.target.value = '';
-                              if (f) void handleBotFileUpload(f, 'p0');
+                              if (f) queueFileForNaming(f, 'p0');
                             }}
                           />
                         </label>
@@ -634,26 +729,22 @@ export const SetupModal: React.FC<Props> = ({
                     </div>
                   )}
 
-                  <div
-                    className="cc-seat-box"
-                    style={{ ['--pc' as string]: mode === 'aivai' ? PLAYER_COLORS[1] : PLAYER_COLORS[1] }}
-                  >
+                  <div className="cc-seat-box" style={{ ['--pc' as string]: PLAYER_COLORS[1] }}>
                     <div className="cc-seat-box-head">
                       <span className="cc-seat-box-title">
-                        <Emblem p={1} size={14} />{' '}
-                        {mode === 'aivai' ? 'Player 2 (Orange · P1)' : 'Opponent Bot'}
+                        <Emblem p={1} size={14} /> {mode === 'aivai' ? 'Player 2 (Orange · P1)' : 'Opponent Bot'}
                       </span>
                       <label className="cc-btn cc-btn-sm" style={{ cursor: 'pointer' }}>
-                        {uploadingSlot === 'p1' ? 'Uploading...' : mode === 'aivai' ? '+ Upload P2' : '+ Upload Bot'}
+                        {mode === 'aivai' ? '+ Upload P2' : '+ Upload Bot'}
                         <input
                           type="file"
                           accept=".zip,.py,.cpp,.js"
                           hidden
-                          disabled={Boolean(uploadingSlot)}
+                          disabled={savingBot}
                           onChange={e => {
                             const f = e.target.files?.[0];
                             e.target.value = '';
-                            if (f) void handleBotFileUpload(f, 'p1');
+                            if (f) queueFileForNaming(f, 'p1');
                           }}
                         />
                       </label>
@@ -668,17 +759,28 @@ export const SetupModal: React.FC<Props> = ({
                     </label>
                   )}
 
-                  {activeJsEntry && (
+                  {showDraftEditor && (
                     <div className="cc-stack">
-                      <div className="small cc-dim">Editing JS Bot: <b>{activeJsEntry.name}</b></div>
+                      <div className="cc-row">
+                        <input
+                          className="cc-input"
+                          placeholder="Name your JS bot..."
+                          value={draftJs.name}
+                          onChange={e => setDraftJs(prev => ({ ...prev, name: e.target.value }))}
+                        />
+                        <button
+                          className="cc-btn"
+                          disabled={!bridge.ok || savingBot}
+                          onClick={() => void handlePublishDraftJs()}
+                        >
+                          Publish to DB
+                        </button>
+                      </div>
                       <textarea
                         className="cc-input mono cc-textarea"
                         rows={5}
-                        value={activeJsEntry.code}
-                        onChange={e => {
-                          const code = e.target.value;
-                          setJsBots(prev => prev.map(j => (j.id === activeJsEntry.id ? { ...j, code } : j)));
-                        }}
+                        value={draftJs.code}
+                        onChange={e => setDraftJs(prev => ({ ...prev, code: e.target.value }))}
                       />
                     </div>
                   )}
@@ -814,7 +916,7 @@ export const SetupModal: React.FC<Props> = ({
           <button className="cc-btn" onClick={onClose}>
             Cancel
           </button>
-          <button className="cc-btn cc-btn-primary" onClick={launch} disabled={remoteBusy || Boolean(uploadingSlot)}>
+          <button className="cc-btn cc-btn-primary" onClick={launch} disabled={remoteBusy || savingBot}>
             {remoteBusy
               ? 'Connecting...'
               : mode === 'remote'

@@ -4,6 +4,9 @@
   "version": "1.0.0",
   "type": "module",
   "description": "Interactive playable web simulator and strategy lab for Shaastra 2027 Code Conquest",
+  "engines": {
+    "node": ">=22.6.0"
+  },
   "scripts": {
     "dev": "node scripts/dev.mjs",
     "dev:web": "vite",
