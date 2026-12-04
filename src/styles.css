@@ -1209,6 +1209,59 @@ code {
   color: var(--cc-dim);
 }
 
+.cc-seat-box {
+  background: rgba(11, 16, 28, 0.88);
+  border: 1px solid var(--cc-line);
+  border-left: 3px solid var(--pc, var(--cc-accent));
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.cc-seat-box-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cc-seat-box-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 700;
+  font-size: 0.94rem;
+}
+
+.cc-bot-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cc-bot-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  background: var(--cc-panel-2);
+  border: 1px solid var(--cc-line);
+  font-size: 0.8rem;
+}
+
+.cc-elim-note {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--cc-line);
+  font-size: 0.8rem;
+  color: var(--cc-dim);
+  line-height: 1.45;
+}
+
 .cc-upload-btn {
   display: block;
   text-align: center;

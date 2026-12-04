@@ -119,7 +119,56 @@ int main() {
     body: JSON.stringify({ sessionId: cppStart.sessionId }),
   });
 
-  console.log('Bridge + Python + C++17 bot end-to-end check: PASSED.');
+  // 3. Verify GET /api/bots lists both registered bots
+  const listRes = await (await fetch(`http://127.0.0.1:${port}/api/bots`)).json();
+  assert.ok(listRes.ok && listRes.bots.length >= 2, 'GET /api/bots must list registered bots');
+
+  // 4. Verify crashing & stdin-closing bots immediately return eliminatedReason
+  const badPy = `import sys\nfor l in sys.stdin:\n  if l.strip()=='END': break\nprint('READY', flush=True)\nfor l in sys.stdin:\n  if l.strip()=='END':\n    sys.stdin.close()\n    sys.exit(2)\n`;
+  const badUp = await (await fetch(`http://127.0.0.1:${port}/api/bot/upload`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ filename: 'crash_bot.py', kind: 'python', text: badPy }),
+  })).json();
+  assert.ok(badUp.ok);
+  const badStart = await (await fetch(`http://127.0.0.1:${port}/api/bot/session/start`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ botId: badUp.bot.id, initText: g.initText(0), timeoutMs: 3000 }),
+  })).json();
+  assert.ok(badStart.ok);
+  const badTurn = await (await fetch(`http://127.0.0.1:${port}/api/bot/session/turn`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId: badStart.sessionId, frameText: g.frame(0), turn: 1, timeoutMs: 1000 }),
+  })).json();
+  assert.ok(badTurn.eliminatedReason, 'Crashing / stdin-closing bot must report eliminatedReason');
+
+  // 5. Verify slow bot reports timedOut without dying until 4th strike
+  const slowPy = `import sys, time\nfor l in sys.stdin:\n  if l.strip()=='END': break\nprint('READY', flush=True)\nwhile True: time.sleep(0.5)\n`;
+  const slowUp = await (await fetch(`http://127.0.0.1:${port}/api/bot/upload`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ filename: 'slow_bot.py', kind: 'python', text: slowPy }),
+  })).json();
+  const slowStart = await (await fetch(`http://127.0.0.1:${port}/api/bot/session/start`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ botId: slowUp.bot.id, initText: g.initText(0), timeoutMs: 3000 }),
+  })).json();
+  const slowTurn = await (await fetch(`http://127.0.0.1:${port}/api/bot/session/turn`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId: slowStart.sessionId, frameText: g.frame(0), turn: 1, timeoutMs: 120 }),
+  })).json();
+  assert.equal(slowTurn.timedOut, true, 'Slow bot must report timedOut=true');
+  await fetch(`http://127.0.0.1:${port}/api/bot/session/stop`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId: slowStart.sessionId }),
+  });
+
+  console.log('Bridge + Python + C++17 + crash/EPIPE/timeout checks: PASSED.');
 } finally {
   srv.kill('SIGTERM');
 }

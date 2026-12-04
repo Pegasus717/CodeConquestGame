@@ -1,10 +1,19 @@
 import React, { useEffect, useState } from 'react';
 import { BUILTIN_BOTS, type BuiltinBotId } from '../bots/builtinBots.ts';
-import { checkBridgeHealth, registerLocalBotDir, uploadNativeBotFile, type BridgeHealth } from '../bots/bridgeBot.ts';
+import {
+  checkBridgeHealth,
+  fetchUploadedBots,
+  registerLocalBotDir,
+  uploadNativeBotFile,
+  type BridgeHealth,
+  type UploadedBotInfo,
+} from '../bots/bridgeBot.ts';
 import { JS_BOT_TEMPLATE } from '../bots/workerBot.ts';
 import mapsJson from '../data/maps.json';
 import type { MapPreset, ReplayData } from '../engine/types.ts';
 import { createRemoteRoom, joinRemoteRoom, type RoomAuthResponse } from '../multiplayer/roomClient.ts';
+import { PLAYER_COLORS } from '../replay/officialDraw.ts';
+import { Emblem } from './OfficialWidgets.tsx';
 
 export type MatchMode = 'hvai' | 'solo' | 'remote' | 'hvh' | 'aivai';
 
@@ -36,7 +45,20 @@ interface Props {
   onClose: () => void;
 }
 
+interface JsBotEntry {
+  id: string;
+  name: string;
+  code: string;
+}
+
 const MAPS: MapPreset[] = mapsJson.maps;
+
+function specToChoice(spec: SeatSpec, fallback: string): string {
+  if (spec.kind === 'builtin') return `builtin:${spec.botId}`;
+  if (spec.kind === 'native') return `native:${spec.nativeBotId}`;
+  if (spec.kind === 'js') return 'js:custom-js';
+  return fallback;
+}
 
 export const SetupModal: React.FC<Props> = ({
   current,
@@ -64,29 +86,58 @@ export const SetupModal: React.FC<Props> = ({
   const [remoteTurnTimerSec, setRemoteTurnTimerSec] = useState<number>(0);
   const [remoteBusy, setRemoteBusy] = useState(false);
 
-  // Bot selections
-  const [p0Builtin, setP0Builtin] = useState<BuiltinBotId>('pipeline');
-  const [p1Source, setP1Source] = useState<'builtin' | 'js' | 'native'>(
-    current.p1.kind === 'js' ? 'js' : current.p1.kind === 'native' ? 'native' : 'builtin'
-  );
-  const [p1Builtin, setP1Builtin] = useState<BuiltinBotId>(
-    current.p1.kind === 'builtin' ? current.p1.botId : 'starter'
-  );
-  const [jsName, setJsName] = useState('Custom JS Bot');
-  const [jsCode, setJsCode] = useState(current.p1.kind === 'js' ? current.p1.code : JS_BOT_TEMPLATE);
+  // Shared Bot Roster (Uploaded Native + Custom JS + Built-ins)
+  const [uploadedNative, setUploadedNative] = useState<UploadedBotInfo[]>(() => {
+    const initial: UploadedBotInfo[] = [];
+    for (const s of [current.p0, current.p1]) {
+      if (s.kind === 'native' && !initial.some(x => x.id === s.nativeBotId)) {
+        initial.push({ id: s.nativeBotId, name: s.label, cmd: '' });
+      }
+    }
+    return initial;
+  });
 
-  // Bridge state for native .zip / .py / .cpp bots
-  const [bridge, setBridge] = useState<BridgeHealth>({ ok: false });
-  const [nativeBot, setNativeBot] = useState<{ id: string; name: string; cmd: string } | null>(
-    current.p1.kind === 'native' ? { id: current.p1.nativeBotId, name: current.p1.label, cmd: '' } : null
-  );
-  const [localDirInput, setLocalDirInput] = useState('');
-  const [statusMsg, setStatusMsg] = useState<string | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [jsBots, setJsBots] = useState<JsBotEntry[]>(() => {
+    const activeJs = current.p1.kind === 'js' ? current.p1 : current.p0.kind === 'js' ? current.p0 : null;
+    return [
+      {
+        id: 'custom-js',
+        name: activeJs ? activeJs.label : 'Custom JS Bot',
+        code: activeJs ? activeJs.code : JS_BOT_TEMPLATE,
+      },
+    ];
+  });
+  const [editingJsId, setEditingJsId] = useState<string | null>(null);
+
+  // Explicit choices for Player 1 (Blue / P0) and Player 2 (Orange / P1)
+  const [p0Choice, setP0Choice] = useState<string>(() => specToChoice(current.p0, 'builtin:pipeline'));
+  const [p1Choice, setP1Choice] = useState<string>(() => specToChoice(current.p1, 'builtin:starter'));
   const [swapSeats, setSwapSeats] = useState(false);
 
+  // Bridge status & messaging
+  const [bridge, setBridge] = useState<BridgeHealth>({ ok: false });
+  const [localDirInput, setLocalDirInput] = useState('');
+  const [uploadingSlot, setUploadingSlot] = useState<'p0' | 'p1' | 'any' | null>(null);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
   useEffect(() => {
-    checkBridgeHealth().then(setBridge);
+    checkBridgeHealth().then(h => {
+      setBridge(h);
+      if (h.ok) {
+        fetchUploadedBots().then(list => {
+          if (list.length > 0) {
+            setUploadedNative(prev => {
+              const merged = [...list];
+              for (const p of prev) {
+                if (!merged.some(m => m.id === p.id)) merged.push(p);
+              }
+              return merged;
+            });
+          }
+        });
+      }
+    });
   }, []);
 
   const pickOfficialMap = (m: MapPreset) => {
@@ -97,39 +148,67 @@ export const SetupModal: React.FC<Props> = ({
     setSeed(m.seed);
   };
 
-  const handleJsFileUpload = async (file: File) => {
-    setErrorMsg(null);
-    const text = await file.text();
-    setJsName(file.name.replace(/\.js$/i, ''));
-    setJsCode(text);
-    setP1Source('js');
-    setStatusMsg(`Loaded JS bot "${file.name}" into browser Web Worker.`);
-  };
-
-  const handleNativeUpload = async (file: File) => {
-    setErrorMsg(null);
-    setStatusMsg(`Uploading ${file.name} to bot bridge...`);
-    try {
-      const bot = await uploadNativeBotFile(file);
-      setNativeBot(bot);
-      setP1Source('native');
-      setStatusMsg(`Compiled & registered "${bot.name}" (${bot.cmd}).`);
-    } catch (err) {
-      setStatusMsg(null);
-      setErrorMsg((err as Error).message);
+  const assignChoiceToSlot = (choice: string, slot: 'p0' | 'p1' | 'any') => {
+    if (slot === 'p0') {
+      setP0Choice(choice);
+      return;
+    }
+    if (slot === 'p1') {
+      setP1Choice(choice);
+      return;
+    }
+    if (mode === 'hvai') {
+      setP1Choice(choice);
+    } else {
+      // In Bot vs Bot, fill P1 first if P1 is still default builtin, else P2
+      if (p0Choice.startsWith('builtin:')) setP0Choice(choice);
+      else setP1Choice(choice);
     }
   };
 
-  const handleRegisterLocalDir = async () => {
+  const handleBotFileUpload = async (file: File, targetSlot: 'p0' | 'p1' | 'any') => {
+    setErrorMsg(null);
+    const lower = file.name.toLowerCase();
+    if (lower.endsWith('.js')) {
+      const text = await file.text();
+      const id = `js-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const name = file.name.replace(/\.js$/i, '');
+      setJsBots(prev => [...prev, { id, name, code: text }]);
+      setEditingJsId(id);
+      assignChoiceToSlot(`js:${id}`, targetSlot);
+      setStatusMsg(`Loaded JS bot "${name}" and assigned it cleanly.`);
+      return;
+    }
+
+    setUploadingSlot(targetSlot);
+    setStatusMsg(`Compiling & registering ${file.name}...`);
+    try {
+      const bot = await uploadNativeBotFile(file);
+      setUploadedNative(prev => [bot, ...prev.filter(x => x.id !== bot.id)]);
+      assignChoiceToSlot(`native:${bot.id}`, targetSlot);
+      setStatusMsg(`Ready: "${bot.name}" (${bot.cmd}) — assigned to ${targetSlot === 'p0' ? 'Player 1' : targetSlot === 'p1' ? 'Player 2' : mode === 'hvai' ? 'Opponent' : 'slot'}.`);
+    } catch (err) {
+      setStatusMsg(null);
+      setErrorMsg((err as Error).message);
+    } finally {
+      setUploadingSlot(null);
+    }
+  };
+
+  const handleRegisterLocalDir = async (targetSlot: 'p0' | 'p1' | 'any' = 'any') => {
     if (!localDirInput.trim()) return;
     setErrorMsg(null);
+    setUploadingSlot(targetSlot);
     try {
       const bot = await registerLocalBotDir(localDirInput.trim());
-      setNativeBot(bot);
-      setP1Source('native');
+      setUploadedNative(prev => [bot, ...prev.filter(x => x.id !== bot.id)]);
+      assignChoiceToSlot(`native:${bot.id}`, targetSlot);
+      setLocalDirInput('');
       setStatusMsg(`Connected local folder "${bot.name}" (${bot.cmd}).`);
     } catch (err) {
       setErrorMsg((err as Error).message);
+    } finally {
+      setUploadingSlot(null);
     }
   };
 
@@ -145,6 +224,23 @@ export const SetupModal: React.FC<Props> = ({
     } catch (err) {
       setErrorMsg(`Replay load failed: ${(err as Error).message}`);
     }
+  };
+
+  const resolveChoice = (choice: string): SeatSpec => {
+    if (choice.startsWith('native:')) {
+      const id = choice.slice('native:'.length);
+      const found = uploadedNative.find(b => b.id === id);
+      if (!found) throw new Error('Selected uploaded bot is not loaded on bridge');
+      return { kind: 'native', nativeBotId: found.id, label: found.name };
+    }
+    if (choice.startsWith('js:')) {
+      const id = choice.slice('js:'.length);
+      const found = jsBots.find(j => j.id === id) ?? jsBots[0];
+      return { kind: 'js', code: found.code, label: found.name };
+    }
+    const bid = choice.replace(/^builtin:/, '') as BuiltinBotId;
+    const meta = BUILTIN_BOTS.find(b => b.id === bid) ?? BUILTIN_BOTS[0];
+    return { kind: 'builtin', botId: meta.id, label: meta.name };
   };
 
   const mapLabel = useCustomMap
@@ -187,26 +283,15 @@ export const SetupModal: React.FC<Props> = ({
       return;
     }
 
-    const resolveAi = (): SeatSpec => {
-      if (p1Source === 'js') return { kind: 'js', code: jsCode, label: jsName };
-      if (p1Source === 'native') {
-        if (!nativeBot) throw new Error('Upload a .zip/.py/.cpp bot or connect a local bot directory first');
-        return { kind: 'native', nativeBotId: nativeBot.id, label: nativeBot.name };
-      }
-      const meta = BUILTIN_BOTS.find(b => b.id === p1Builtin)!;
-      return { kind: 'builtin', botId: p1Builtin, label: meta.name };
-    };
-
     try {
       let p0: SeatSpec = { kind: 'human', label: 'You' };
       let p1: SeatSpec = { kind: 'human', label: 'Player 2' };
       if (mode === 'hvai') {
-        p1 = resolveAi();
+        p1 = resolveChoice(p1Choice);
         if (swapSeats) [p0, p1] = [p1, p0];
       } else if (mode === 'aivai') {
-        const meta0 = BUILTIN_BOTS.find(b => b.id === p0Builtin)!;
-        p0 = { kind: 'builtin', botId: p0Builtin, label: meta0.name };
-        p1 = resolveAi();
+        p0 = resolveChoice(p0Choice);
+        p1 = resolveChoice(p1Choice);
       }
       onStartMatch({
         mode,
@@ -225,6 +310,42 @@ export const SetupModal: React.FC<Props> = ({
     }
   };
 
+  const renderBotSelect = (value: string, onChange: (val: string) => void, ariaLabel: string) => (
+    <select className="cc-input" value={value} onChange={e => onChange(e.target.value)} aria-label={ariaLabel}>
+      {uploadedNative.length > 0 && (
+        <optgroup label="Uploaded Native Bots (.zip / .py / .cpp)">
+          {uploadedNative.map(b => (
+            <option key={b.id} value={`native:${b.id}`}>
+              {b.name} {b.cmd ? `(${b.cmd})` : ''}
+            </option>
+          ))}
+        </optgroup>
+      )}
+      <optgroup label="Built-in Strategies">
+        {BUILTIN_BOTS.map(b => (
+          <option key={b.id} value={`builtin:${b.id}`}>
+            {b.name} — {b.tagline}
+          </option>
+        ))}
+      </optgroup>
+      <optgroup label="In-Browser JavaScript Bots">
+        {jsBots.map(j => (
+          <option key={j.id} value={`js:${j.id}`}>
+            {j.name} (.js)
+          </option>
+        ))}
+      </optgroup>
+    </select>
+  );
+
+  const activeJsEntry =
+    jsBots.find(j => j.id === editingJsId) ??
+    (mode === 'aivai' && p0Choice.startsWith('js:')
+      ? jsBots.find(j => `js:${j.id}` === p0Choice)
+      : p1Choice.startsWith('js:')
+      ? jsBots.find(j => `js:${j.id}` === p1Choice)
+      : null);
+
   return (
     <div className="cc-modal-backdrop" onClick={onClose}>
       <div className="cc-modal cc-modal-wide" onClick={e => e.stopPropagation()}>
@@ -232,7 +353,7 @@ export const SetupModal: React.FC<Props> = ({
           <div>
             <h2>Match Setup &amp; Bot Upload</h2>
             <p className="cc-dim small">
-              Exact C++17 tournament engine · Remote 2-player rooms, Uploaded Bot (.zip/.py/.cpp/.js), or Replay Takeover
+              Exact C++17 tournament engine · Upload bots (.zip/.py/.cpp/.js), run Bot vs Bot matches, or play remote 2P
             </p>
           </div>
           <button className="cc-btn" onClick={onClose}>
@@ -244,6 +365,15 @@ export const SetupModal: React.FC<Props> = ({
           <button className={mode === 'hvai' ? 'on' : ''} onClick={() => setMode('hvai')}>
             Human vs Bot
           </button>
+          <button
+            className={mode === 'aivai' ? 'on' : ''}
+            onClick={() => {
+              setMode('aivai');
+              setEnforceTurnTimer(true);
+            }}
+          >
+            Bot vs Bot
+          </button>
           <button className={mode === 'solo' ? 'on' : ''} onClick={() => setMode('solo')}>
             Single Player (Solo)
           </button>
@@ -253,16 +383,13 @@ export const SetupModal: React.FC<Props> = ({
           <button className={mode === 'hvh' ? 'on' : ''} onClick={() => setMode('hvh')}>
             2P Local Hotseat
           </button>
-          <button className={mode === 'aivai' ? 'on' : ''} onClick={() => setMode('aivai')}>
-            Bot vs Bot
-          </button>
         </div>
 
         {errorMsg && <div className="cc-alert cc-alert-err">{errorMsg}</div>}
         {statusMsg && <div className="cc-alert cc-alert-ok">{statusMsg}</div>}
 
         <div className="cc-setup-grid">
-          <div className="cc-setup-col">
+          <div className="cc-setup-col cc-stack">
             {mode === 'solo' && (
               <div className="cc-panel">
                 <h3>Single-Player Economy &amp; Routing Practice</h3>
@@ -369,143 +496,209 @@ export const SetupModal: React.FC<Props> = ({
             )}
 
             {(mode === 'hvai' || mode === 'aivai') && (
-              <div className="cc-panel">
-                <h3>{mode === 'aivai' ? 'Player 1 (Blue) vs Player 2 (Orange)' : 'Opponent Bot'}</h3>
-
-                {mode === 'hvai' && (
-                  <label className="cc-check" style={{ marginBottom: 10 }}>
-                    <input type="checkbox" checked={swapSeats} onChange={e => setSwapSeats(e.target.checked)} />
-                    <span>Swap seats (Play as P1 Orange instead of P0 Blue)</span>
-                  </label>
-                )}
-
-                {mode === 'aivai' && (
-                  <label className="cc-field" style={{ marginBottom: 10 }}>
-                    <span>Player 0 Built-in Strategy</span>
-                    <select
-                      className="cc-input"
-                      value={p0Builtin}
-                      onChange={e => setP0Builtin(e.target.value as BuiltinBotId)}
-                    >
-                      {BUILTIN_BOTS.map(b => (
-                        <option key={b.id} value={b.id}>
-                          {b.name}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                )}
-
-                <div className="cc-seg" style={{ marginBottom: 10 }}>
-                  <button className={p1Source === 'builtin' ? 'on' : ''} onClick={() => setP1Source('builtin')}>
-                    Built-in Bots
-                  </button>
-                  <button className={p1Source === 'native' ? 'on' : ''} onClick={() => setP1Source('native')}>
-                    Upload .zip / .py / .cpp
-                  </button>
-                  <button className={p1Source === 'js' ? 'on' : ''} onClick={() => setP1Source('js')}>
-                    In-Browser .js
-                  </button>
-                </div>
-
-                {p1Source === 'builtin' && (
-                  <div className="cc-bot-list">
-                    {BUILTIN_BOTS.map(b => (
-                      <button
-                        key={b.id}
-                        className={`cc-bot-card ${p1Builtin === b.id ? 'on' : ''}`}
-                        onClick={() => setP1Builtin(b.id)}
-                      >
-                        <strong>{b.name}</strong>
-                        <span>{b.tagline}</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                {p1Source === 'native' && (
-                  <div className="cc-stack">
-                    <div className="cc-dim small">
-                      Bridge:{' '}
+              <>
+                {/* Step 1: Shared Bot Upload Library */}
+                <div className="cc-panel cc-stack">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <h3 style={{ margin: 0 }}>1. Upload Bots (.zip / .py / .cpp / .js)</h3>
+                    <span className="small">
                       {bridge.ok ? (
                         <span className="up">
-                          Connected ({bridge.platform} · Python={bridge.pythonCmd || 'none'} · g++=
-                          {bridge.hasGpp ? (bridge.gppVersion ? `v${bridge.gppVersion}` : 'yes') : 'no'})
+                          Bridge Ready · {bridge.pythonCmd || 'py'} · g++ {bridge.gppVersion ? `v${bridge.gppVersion}` : bridge.hasGpp ? 'ok' : 'no'}
                         </span>
                       ) : (
-                        <span className="down">Offline (run `npm run dev` or `npm start`)</span>
+                        <span className="down">Bridge Offline</span>
                       )}
-                    </div>
-                    {bridge.ok && (!bridge.bridgeVersion || bridge.bridgeVersion < 2) && (
-                      <div className="cc-alert cc-alert-err">
-                        Old bot server detected on port 4175! Please stop &amp; restart <code>npm run dev</code> (or
-                        close older terminal processes using port 4175) so C++17 compilation uses GCC 15.2.
-                      </div>
-                    )}
-                    <label className="cc-upload-btn">
-                      <span>Choose Bot `.zip` (with `bot.cmd`), `.py`, or `.cpp`</span>
-                      <input
-                        type="file"
-                        accept=".zip,.py,.cpp"
-                        hidden
-                        onChange={e => {
-                          const f = e.target.files?.[0];
-                          e.target.value = '';
-                          if (f) handleNativeUpload(f);
-                        }}
-                      />
-                    </label>
-                    <div className="cc-row">
-                      <input
-                        className="cc-input"
-                        placeholder="Or paste folder path containing bot.cmd..."
-                        value={localDirInput}
-                        onChange={e => setLocalDirInput(e.target.value)}
-                      />
-                      <button className="cc-btn" onClick={handleRegisterLocalDir} disabled={!bridge.ok}>
-                        Link
-                      </button>
-                    </div>
-                    {nativeBot && (
-                      <div className="cc-alert cc-alert-ok">
-                        Active: <b>{nativeBot.name}</b> (<code>{nativeBot.cmd}</code>)
-                      </div>
-                    )}
-                    <label className="cc-check">
-                      <input
-                        type="checkbox"
-                        checked={enforceTurnTimer}
-                        onChange={e => setEnforceTurnTimer(e.target.checked)}
-                      />
-                      <span>Enforce strict 250ms / 3-strike timeout (disable while thinking slowly)</span>
-                    </label>
+                    </span>
                   </div>
-                )}
 
-                {p1Source === 'js' && (
-                  <div className="cc-stack">
-                    <label className="cc-upload-btn">
-                      <span>Load `.js` Bot Script</span>
-                      <input
-                        type="file"
-                        accept=".js"
-                        hidden
+                  {bridge.ok && (!bridge.bridgeVersion || bridge.bridgeVersion < 2) && (
+                    <div className="cc-alert cc-alert-err" style={{ marginBottom: 0 }}>
+                      Old bot server detected on port 4175! Restart <code>npm run dev</code> so C++17 uses GCC 15.2.
+                    </div>
+                  )}
+
+                  <label className="cc-upload-btn">
+                    <span>
+                      {uploadingSlot === 'any'
+                        ? 'Compiling bot...'
+                        : '+ Upload Bot File (.zip with bot.cmd, .py, .cpp, or .js)'}
+                    </span>
+                    <input
+                      type="file"
+                      accept=".zip,.py,.cpp,.js"
+                      hidden
+                      disabled={Boolean(uploadingSlot)}
+                      onChange={e => {
+                        const f = e.target.files?.[0];
+                        e.target.value = '';
+                        if (f) void handleBotFileUpload(f, 'any');
+                      }}
+                    />
+                  </label>
+
+                  <div className="cc-row">
+                    <input
+                      className="cc-input"
+                      placeholder="Or link local bot folder containing bot.cmd..."
+                      value={localDirInput}
+                      onChange={e => setLocalDirInput(e.target.value)}
+                    />
+                    <button
+                      className="cc-btn"
+                      onClick={() => void handleRegisterLocalDir('any')}
+                      disabled={!bridge.ok || Boolean(uploadingSlot)}
+                    >
+                      Link
+                    </button>
+                  </div>
+
+                  {uploadedNative.length > 0 && (
+                    <div className="cc-bot-chips">
+                      {uploadedNative.map(b => (
+                        <span key={b.id} className="cc-bot-chip">
+                          <b>{b.name}</b>
+                          {mode === 'aivai' ? (
+                            <>
+                              <button
+                                className={`cc-btn cc-btn-sm ${p0Choice === `native:${b.id}` ? 'on' : ''}`}
+                                onClick={() => setP0Choice(`native:${b.id}`)}
+                                title={`Set ${b.name} as Player 1 (Blue)`}
+                              >
+                                P1
+                              </button>
+                              <button
+                                className={`cc-btn cc-btn-sm ${p1Choice === `native:${b.id}` ? 'on' : ''}`}
+                                onClick={() => setP1Choice(`native:${b.id}`)}
+                                title={`Set ${b.name} as Player 2 (Orange)`}
+                              >
+                                P2
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              className={`cc-btn cc-btn-sm ${p1Choice === `native:${b.id}` ? 'on' : ''}`}
+                              onClick={() => setP1Choice(`native:${b.id}`)}
+                            >
+                              Select
+                            </button>
+                          )}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Step 2: Symmetric Seat Selection */}
+                <div className="cc-panel cc-stack">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <h3 style={{ margin: 0 }}>
+                      {mode === 'aivai' ? '2. Select Matchup (Player 1 vs Player 2)' : '2. Select Opponent Bot'}
+                    </h3>
+                    {mode === 'aivai' && (
+                      <button
+                        className="cc-btn cc-btn-sm"
+                        onClick={() => {
+                          setP0Choice(p1Choice);
+                          setP1Choice(p0Choice);
+                        }}
+                        title="Swap Player 1 and Player 2 bots"
+                      >
+                        ⇄ Swap Sides
+                      </button>
+                    )}
+                  </div>
+
+                  {mode === 'aivai' && (
+                    <div className="cc-seat-box" style={{ ['--pc' as string]: PLAYER_COLORS[0] }}>
+                      <div className="cc-seat-box-head">
+                        <span className="cc-seat-box-title">
+                          <Emblem p={0} size={14} /> Player 1 (Blue · P0)
+                        </span>
+                        <label className="cc-btn cc-btn-sm" style={{ cursor: 'pointer' }}>
+                          {uploadingSlot === 'p0' ? 'Uploading...' : '+ Upload P1'}
+                          <input
+                            type="file"
+                            accept=".zip,.py,.cpp,.js"
+                            hidden
+                            disabled={Boolean(uploadingSlot)}
+                            onChange={e => {
+                              const f = e.target.files?.[0];
+                              e.target.value = '';
+                              if (f) void handleBotFileUpload(f, 'p0');
+                            }}
+                          />
+                        </label>
+                      </div>
+                      {renderBotSelect(p0Choice, setP0Choice, 'Player 1 Bot')}
+                    </div>
+                  )}
+
+                  <div
+                    className="cc-seat-box"
+                    style={{ ['--pc' as string]: mode === 'aivai' ? PLAYER_COLORS[1] : PLAYER_COLORS[1] }}
+                  >
+                    <div className="cc-seat-box-head">
+                      <span className="cc-seat-box-title">
+                        <Emblem p={1} size={14} />{' '}
+                        {mode === 'aivai' ? 'Player 2 (Orange · P1)' : 'Opponent Bot'}
+                      </span>
+                      <label className="cc-btn cc-btn-sm" style={{ cursor: 'pointer' }}>
+                        {uploadingSlot === 'p1' ? 'Uploading...' : mode === 'aivai' ? '+ Upload P2' : '+ Upload Bot'}
+                        <input
+                          type="file"
+                          accept=".zip,.py,.cpp,.js"
+                          hidden
+                          disabled={Boolean(uploadingSlot)}
+                          onChange={e => {
+                            const f = e.target.files?.[0];
+                            e.target.value = '';
+                            if (f) void handleBotFileUpload(f, 'p1');
+                          }}
+                        />
+                      </label>
+                    </div>
+                    {renderBotSelect(p1Choice, setP1Choice, 'Player 2 Bot')}
+                  </div>
+
+                  {mode === 'hvai' && (
+                    <label className="cc-check">
+                      <input type="checkbox" checked={swapSeats} onChange={e => setSwapSeats(e.target.checked)} />
+                      <span>Swap seats (Play as P1 Orange instead of P0 Blue)</span>
+                    </label>
+                  )}
+
+                  {activeJsEntry && (
+                    <div className="cc-stack">
+                      <div className="small cc-dim">Editing JS Bot: <b>{activeJsEntry.name}</b></div>
+                      <textarea
+                        className="cc-input mono cc-textarea"
+                        rows={5}
+                        value={activeJsEntry.code}
                         onChange={e => {
-                          const f = e.target.files?.[0];
-                          e.target.value = '';
-                          if (f) handleJsFileUpload(f);
+                          const code = e.target.value;
+                          setJsBots(prev => prev.map(j => (j.id === activeJsEntry.id ? { ...j, code } : j)));
                         }}
                       />
-                    </label>
-                    <textarea
-                      className="cc-input mono cc-textarea"
-                      rows={7}
-                      value={jsCode}
-                      onChange={e => setJsCode(e.target.value)}
+                    </div>
+                  )}
+
+                  <label className="cc-check">
+                    <input
+                      type="checkbox"
+                      checked={enforceTurnTimer}
+                      onChange={e => setEnforceTurnTimer(e.target.checked)}
                     />
+                    <span>Enforce official 250ms turn timer (4th timeout eliminates)</span>
+                  </label>
+
+                  <div className="cc-elim-note">
+                    <b>Match Elimination Rules:</b> A team is immediately eliminated when it has{' '}
+                    <b>0 rovers &amp; bank &lt; 70 ore</b>, its bot <b>crashes</b>, its bot{' '}
+                    <b>stops reading input</b>, or it <b>exceeds 3 timeouts</b> (4th timeout eliminates).
                   </div>
-                )}
-              </div>
+                </div>
+              </>
             )}
           </div>
 
@@ -609,7 +802,7 @@ export const SetupModal: React.FC<Props> = ({
                   hidden
                   onChange={e => {
                     const f = e.target.files?.[0];
-                    if (f) handleReplayUpload(f);
+                    if (f) void handleReplayUpload(f);
                   }}
                 />
               </label>
@@ -621,7 +814,7 @@ export const SetupModal: React.FC<Props> = ({
           <button className="cc-btn" onClick={onClose}>
             Cancel
           </button>
-          <button className="cc-btn cc-btn-primary" onClick={launch} disabled={remoteBusy}>
+          <button className="cc-btn cc-btn-primary" onClick={launch} disabled={remoteBusy || Boolean(uploadingSlot)}>
             {remoteBusy
               ? 'Connecting...'
               : mode === 'remote'
@@ -630,6 +823,8 @@ export const SetupModal: React.FC<Props> = ({
                 : joinSpectator
                 ? 'Watch Room'
                 : 'Join Room as Player'
+              : mode === 'aivai'
+              ? 'Start Bot vs Bot Match'
               : 'Launch Match'}
           </button>
         </div>

@@ -342,8 +342,18 @@ function spawnSession(bot) {
     }
   };
 
-  proc.stdin.on('error', () => {
-    // Ignore broken pipe if child exits before consuming turn
+  proc.stdin.on('error', err => {
+    if (!sess.deadReason) {
+      sess.deadReason = err?.code === 'EPIPE' ? 'stopped reading input (EPIPE)' : `stdin error: ${err?.message || 'broken pipe'}`;
+    }
+    notify();
+  });
+
+  proc.stdin.on('close', () => {
+    if (!sess.deadReason && !sess.proc.killed) {
+      sess.deadReason = 'stopped reading input (stdin closed)';
+    }
+    notify();
   });
 
   proc.stdout.setEncoding('utf8');
@@ -476,6 +486,11 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    if (req.method === 'GET' && url.pathname === '/api/bots') {
+      const list = Array.from(bots.values()).map(b => ({ id: b.id, name: b.name, cmd: b.cmd }));
+      return sendJson(res, 200, { ok: true, bots: list });
+    }
+
     // ---------- Remote 2P Multiplayer Rooms ----------
     if (req.method === 'POST' && url.pathname === '/api/room/create') {
       const body = await readJsonBody(req);
@@ -571,7 +586,16 @@ const server = http.createServer(async (req, res) => {
       const sess = spawnSession(bot);
       const timeoutMs = Number(body.timeoutMs || 3000);
       try {
-        sess.proc.stdin.write(body.initText);
+        if (sess.deadReason) throw new Error(sess.deadReason);
+        if (!sess.proc.stdin.writable || sess.proc.stdin.destroyed || sess.proc.stdin.writableEnded) {
+          sess.deadReason = 'stopped reading input';
+          throw new Error(sess.deadReason);
+        }
+        sess.proc.stdin.write(body.initText, err => {
+          if (err && !sess.deadReason) {
+            sess.deadReason = err.code === 'EPIPE' ? 'stopped reading input (EPIPE)' : `stdin error: ${err.message}`;
+          }
+        });
         const reply = await nextLine(sess, timeoutMs);
         const stderr = sess.stderrLines.splice(0);
         return sendJson(res, 200, { ok: true, sessionId: sess.id, reply, stderr });
@@ -593,7 +617,16 @@ const server = http.createServer(async (req, res) => {
       const warnings = [];
 
       try {
-        sess.proc.stdin.write(body.frameText);
+        if (sess.deadReason) throw new Error(sess.deadReason);
+        if (!sess.proc.stdin.writable || sess.proc.stdin.destroyed || sess.proc.stdin.writableEnded) {
+          sess.deadReason = 'stopped reading input';
+          throw new Error(sess.deadReason);
+        }
+        sess.proc.stdin.write(body.frameText, err => {
+          if (err && !sess.deadReason) {
+            sess.deadReason = err.code === 'EPIPE' ? 'stopped reading input (EPIPE)' : `stdin error: ${err.message}`;
+          }
+        });
         while (true) {
           const left = timeoutMs - (Date.now() - t0);
           if (left <= 0) throw new Error('TIMEOUT');

@@ -14,6 +14,12 @@ export interface BridgeHealth {
   lanIps?: string[];
 }
 
+export interface UploadedBotInfo {
+  id: string;
+  name: string;
+  cmd: string;
+}
+
 export async function checkBridgeHealth(): Promise<BridgeHealth> {
   try {
     const res = await fetch('/api/health');
@@ -21,6 +27,17 @@ export async function checkBridgeHealth(): Promise<BridgeHealth> {
     return await res.json();
   } catch {
     return { ok: false };
+  }
+}
+
+export async function fetchUploadedBots(): Promise<UploadedBotInfo[]> {
+  try {
+    const res = await fetch('/api/bots');
+    if (!res.ok) return [];
+    const data = await res.json();
+    return Array.isArray(data.bots) ? data.bots : [];
+  } catch {
+    return [];
   }
 }
 

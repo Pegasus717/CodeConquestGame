@@ -410,7 +410,7 @@ export default function App() {
     if (uploadedReplay) return uploadedReplay;
     if (isRemote && remoteSession) return remoteSession.snap.replay;
     return game.replayData();
-  }, [uploadedReplay, isRemote, remoteSession, game]);
+  }, [uploadedReplay, isRemote, remoteSession, game, animNonce]);
 
   const latestTurn = activeReplay.turns.length - 1;
   const displayTurn = uploadedReplay
@@ -558,7 +558,17 @@ export default function App() {
           }
         }
 
+        if (game.gameOver()) {
+          const rt = game.recordTurn();
+          setAnimNonce(n => n + 1);
+          setAutoPlay(false);
+          disposeBots();
+          sfx.victory();
+          return rt;
+        }
+
         game.turn++;
+        const maxStrikes = game.cfg.max_strikes ?? 3;
         for (let pIdx = 0; pIdx < game.P; pIdx++) {
           const bot = botsRef.current[pIdx];
           if (!bot || game.pl[pIdx].eliminated) continue;
@@ -567,15 +577,20 @@ export default function App() {
           for (const s of res.stderr ?? []) addLog(`[P${pIdx}] ${s}`, 'warn');
           if (res.eliminatedReason) {
             game.eliminate(pIdx, res.eliminatedReason);
-            addLog(`P${pIdx} forfeited: ${res.eliminatedReason}`, 'combat');
-          } else {
-            if (res.timedOut && matchCfg.enforceTurnTimer) {
-              game.pl[pIdx].timeouts++;
-              addLog(`P${pIdx} timed out (${game.pl[pIdx].timeouts}/3)`, 'warn');
-              if (game.pl[pIdx].timeouts >= 3) {
-                game.eliminate(pIdx, '3 timeouts');
-              }
+            addLog(`P${pIdx} eliminated: ${res.eliminatedReason}`, 'combat');
+          } else if (res.timedOut) {
+            game.pl[pIdx].timeouts++;
+            if (game.pl[pIdx].timeouts > maxStrikes) {
+              game.eliminate(pIdx, `exceeded ${maxStrikes} timeouts (${game.pl[pIdx].timeouts}th timeout)`);
+              addLog(`P${pIdx} eliminated: exceeded ${maxStrikes} timeouts (4th timeout)`, 'combat');
+            } else {
+              addLog(
+                `P${pIdx} timeout #${game.pl[pIdx].timeouts}/${maxStrikes} tolerated (>${maxStrikes} eliminates)`,
+                'warn'
+              );
             }
+            prepared[pIdx] = createTurnInput();
+          } else {
             const semi = res.commandLine.indexOf(';');
             const body = semi >= 0 ? res.commandLine.slice(semi + 1) : res.commandLine;
             prepared[pIdx] = game.parseCommands(pIdx, body);
@@ -627,7 +642,11 @@ export default function App() {
         else if (rt.events.some(e => e[0] === 'warp')) sfx.warp();
         else sfx.turnResolve();
 
-        if (game.gameOver()) sfx.victory();
+        if (game.gameOver()) {
+          setAutoPlay(false);
+          disposeBots();
+          sfx.victory();
+        }
         return rt;
       } catch (err) {
         addLog(`Engine error: ${(err as Error).message}`, 'combat');
@@ -637,7 +656,21 @@ export default function App() {
         setBusy(false);
       }
     },
-    [game, isRemote, uploadedReplay, standingOrders, humanInputs, memories, matchCfg, activeArena, applyStandingOrdersForSeat, ensureBotInitialized, addLog, pushToast]
+    [
+      game,
+      isRemote,
+      uploadedReplay,
+      standingOrders,
+      humanInputs,
+      memories,
+      matchCfg,
+      activeArena,
+      applyStandingOrdersForSeat,
+      ensureBotInitialized,
+      disposeBots,
+      addLog,
+      pushToast,
+    ]
   );
 
   // Instant single-turn helper merging a direct action/spawn/upgrade with any queued orders
@@ -1118,13 +1151,14 @@ export default function App() {
   // Start local match (Solo, HvAI, HvH, AIvAI)
   const handleStartLocalMatch = (cfg: MatchConfig) => {
     cancelMarch();
+    disposeBots();
     setActiveArena(null);
     setRemoteSession(null);
     setUploadedReplay(null);
     setReplayPlaying(false);
     setScrubTurn(null);
     setBannerClosed(false);
-    setAutoPlay(false);
+    setAutoPlay(cfg.mode === 'aivai');
     if (window.location.search.includes('room=')) {
       window.history.replaceState({}, '', window.location.pathname);
     }
